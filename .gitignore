@@ -1,0 +1,12 @@
+# 敏感配置与密钥文件
+api_key.txt
+c_note_config.json
+
+# 临时文件与日志
+*.log
+debug.log
+img/
+
+# IDE配置文件（避免提交到远程仓库）
+.idea/
+*.iml
