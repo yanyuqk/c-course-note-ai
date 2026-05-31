@@ -7,6 +7,18 @@ c_note_config.json
 debug.log
 img/
 
-# IDE配置文件（避免提交到远程仓库）
+# Python缓存
+__pycache__/
+*.pyc
+*.pyo
+
+# 调试文件
+.dbg/
+debug-*.md
+
+# IDE配置文件
 .idea/
 *.iml
+
+# 测试产物
+.pytest_cache/

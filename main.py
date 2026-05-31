@@ -97,14 +97,17 @@ running = False
 audio_running = False
 generate_lock = threading.Lock()
 
-# 设置控件全局
-entry_api_key = None
-entry_base_url = None
-combo_model_chat = None
-combo_model_whisper = None
-entry_interval = None
+# ===================== 【核心修改】预创建全局tk变量，程序启动即就绪，彻底解决None报错 =====================
+var_api_key = None
+var_base_url = None
+var_model_chat = None
+var_model_whisper = None
+var_capture_interval = None
+var_audio_device = None
+var_audio_switch = None
+
 combo_audio_device = None
-audio_switch = None
+status_bar = None
 
 temp_audio_path = os.path.join(tempfile.gettempdir(), "course_temp_audio.wav")
 test_audio_path = os.path.join(tempfile.gettempdir(), "test_recording.wav")
@@ -119,11 +122,14 @@ def save_config():
         "model_chat": MODEL_CHAT,
         "model_whisper": MODEL_WHISPER,
         "capture_interval": CAPTURE_INTERVAL,
-        "last_audio_device": LAST_AUDIO_DEVICE
+        "last_audio_device": LAST_AUDIO_DEVICE,
+        "cap_area": cap_area
     }
     try:
+        raw = json.dumps(config, ensure_ascii=False, indent=2)
+        safe = raw.encode("utf-8", errors="surrogatepass").decode("utf-8", errors="replace")
         with open(CONFIG_PATH, "w", encoding="utf-8") as f:
-            json.dump(config, f, ensure_ascii=False, indent=2)
+            f.write(safe)
         return True
     except Exception as e:
         print(f"[配置保存失败] {e}")
@@ -131,7 +137,7 @@ def save_config():
 
 
 def load_config():
-    global API_KEY, BASE_URL, MODEL_CHAT, MODEL_WHISPER, CAPTURE_INTERVAL, LAST_AUDIO_DEVICE
+    global API_KEY, BASE_URL, MODEL_CHAT, MODEL_WHISPER, CAPTURE_INTERVAL, LAST_AUDIO_DEVICE, cap_area
     try:
         if os.path.exists(CONFIG_PATH):
             with open(CONFIG_PATH, "r", encoding="utf-8") as f:
@@ -139,10 +145,13 @@ def load_config():
             API_KEY = config.get("api_key", "")
             BASE_URL = config.get("base_url", "")
             MODEL_CHAT = config.get("model_chat", "mimo-v2.5")
-            MODEL_WHISPER = config.get("model_whisper", "whisper-1")
+            MODEL_WHISPER = config.get("whisper-1", "whisper-1")
             CAPTURE_INTERVAL = config.get("capture_interval", 2)
             LAST_AUDIO_DEVICE = config.get("last_audio_device", "")
+            cap_area = config.get("cap_area", None)
             print("[配置] 已成功加载上次保存的设置")
+            if cap_area:
+                print("[配置] 已自动恢复上一次框选的屏幕区域")
     except Exception as e:
         print(f"[配置加载失败] {e}")
 
@@ -166,8 +175,13 @@ def check_multimodal_model_valid():
 
 # ===================== 工具函数 =====================
 def update_status(text):
-    status_bar.config(text=f"状态：{text}")
-    print(f"[状态] {text}")
+    safe_text = text.encode("utf-8", errors="surrogatepass").decode("utf-8", errors="replace")
+    if 'status_bar' in globals() and status_bar is not None:
+        try:
+            status_bar.config(text=f"状态：{safe_text}")
+        except:
+            pass
+    print(f"[状态] {safe_text}")
 
 
 def safe_ui_update(func):
@@ -233,21 +247,22 @@ def refresh_audio_devices():
     if not devs:
         return
     names = [d["name"] for d in devs]
-    combo_audio_device['values'] = names
+    if combo_audio_device is not None:
+        combo_audio_device['values'] = names
     if LAST_AUDIO_DEVICE and LAST_AUDIO_DEVICE in names:
-        combo_audio_device.current(names.index(LAST_AUDIO_DEVICE))
+        var_audio_device.set(LAST_AUDIO_DEVICE)
     else:
         try:
             def_spk = sc.default_speaker()
-            combo_audio_device.current(names.index(def_spk.name))
+            var_audio_device.set(def_spk.name)
         except:
             if names:
-                combo_audio_device.current(0)
+                var_audio_device.set(names[0])
     update_status("音频设备已刷新")
 
 
 def get_selected_audio_device():
-    name = combo_audio_device.get()
+    name = var_audio_device.get()
     for s in sc.all_speakers():
         if s.name == name:
             return s
@@ -267,43 +282,35 @@ def init_clients():
         return False
 
 
-# ===================== 【已彻底修复】设置窗口：底部按钮永久可见 + 滚动区域防溢出 =====================
+# ===================== 【已彻底修复】设置窗口 =====================
 def open_settings_window():
-    global entry_api_key, entry_base_url, combo_model_chat
-    global combo_model_whisper, entry_interval, combo_audio_device, audio_switch
+    global combo_audio_device
 
-    # 窗口初始化，设置最小尺寸，防止用户手动缩小导致布局异常
     settings_win = tk.Toplevel(root)
     settings_win.title("全局设置")
     settings_win.geometry("750x580")
-    settings_win.minsize(750, 500)  # 新增：设置窗口最小尺寸
-    settings_win.resizable(True, True)  # 改为可缩放，适配不同屏幕DPI
+    settings_win.minsize(750, 500)
+    settings_win.resizable(True, True)
     settings_win.attributes("-topmost", True)
     ft = ("微软雅黑", 10)
 
-    # ===================== 核心修复1：先pack底部按钮栏，优先占用空间，永远不会被挤走 =====================
-    # 底部固定按钮容器，永远在窗口最底部
     btn_frame = tk.Frame(settings_win)
     btn_frame.pack(fill=tk.X, padx=25, pady=15, side=tk.BOTTOM)
 
-    # 保存功能（完全保留原有逻辑，无修改）
     def save_settings():
         global API_KEY, BASE_URL, MODEL_CHAT, MODEL_WHISPER, CAPTURE_INTERVAL, LAST_AUDIO_DEVICE
         try:
-            # 读取控件值
-            new_api_key = entry_api_key.get().strip()
-            new_base_url = entry_base_url.get().strip()
-            new_model_chat = force_correct_model(combo_model_chat.get().strip())
-            new_model_whisper = combo_model_whisper.get().strip()
-            new_interval = int(entry_interval.get().strip())
-            new_audio_device = combo_audio_device.get()
+            new_api_key = var_api_key.get().strip()
+            new_base_url = var_base_url.get().strip()
+            new_model_chat = force_correct_model(var_model_chat.get().strip())
+            new_model_whisper = var_model_whisper.get().strip()
+            new_interval = int(var_capture_interval.get().strip())
+            new_audio_device = var_audio_device.get()
 
-            # 校验必填项
             if not new_api_key or not new_base_url:
                 messagebox.showwarning("输入错误", "API密钥和接口地址不能为空！")
                 return
 
-            # 更新全局变量
             API_KEY = new_api_key
             BASE_URL = new_base_url
             MODEL_CHAT = new_model_chat
@@ -311,9 +318,9 @@ def open_settings_window():
             CAPTURE_INTERVAL = new_interval
             LAST_AUDIO_DEVICE = new_audio_device
 
-            # 保存到本地文件
+            var_model_chat.set(MODEL_CHAT)
+
             if save_config():
-                # 初始化客户端
                 if init_clients():
                     messagebox.showinfo("保存成功", "配置已永久保存，下次打开自动加载！")
                     update_status("配置已保存并永久生效")
@@ -328,13 +335,10 @@ def open_settings_window():
         except Exception as e:
             messagebox.showerror("保存失败", f"未知错误：{str(e)}")
 
-    # 一键设置推荐模型（完全保留原有逻辑，无修改）
     def set_recommend_model():
-        combo_model_chat.delete(0, tk.END)
-        combo_model_chat.insert(0, "mimo-v2.5")
+        var_model_chat.set("mimo-v2.5")
         messagebox.showinfo("完成", "已设为官方推荐 mimo-v2.5 多模态模型")
 
-    # 按钮布局（完全保留原有样式）
     tk.Button(
         btn_frame,
         text="一键设推荐模型",
@@ -353,94 +357,74 @@ def open_settings_window():
         width=15
     ).pack(side=tk.RIGHT, padx=5)
 
-    # ===================== 核心修复2：创建可滚动的主内容区域，内容再多也不会溢出 =====================
-    # 滚动区域外层容器，占用按钮栏之外的所有剩余空间
     scroll_container = ttk.Frame(settings_win)
     scroll_container.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
 
-    # 创建Canvas + 垂直滚动条
     canvas = tk.Canvas(scroll_container, highlightthickness=0)
     scrollbar = ttk.Scrollbar(scroll_container, orient="vertical", command=canvas.yview)
     canvas.configure(yscrollcommand=scrollbar.set)
 
-    # 滚动条和Canvas布局
     scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
     canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
 
-    # 真正存放所有配置控件的主Frame
     main_frame = ttk.Frame(canvas, padding="15 10 15 10")
     canvas_window = canvas.create_window((0, 0), window=main_frame, anchor="nw")
 
-    # 绑定事件：内容变化时自动更新滚动区域
     def update_scrollregion(event):
         canvas.configure(scrollregion=canvas.bbox("all"))
+
     main_frame.bind("<Configure>", update_scrollregion)
 
-    # 绑定事件：窗口缩放时，自动适配Canvas宽度
     def on_canvas_resize(event):
         canvas.itemconfig(canvas_window, width=event.width)
+
     canvas.bind("<Configure>", on_canvas_resize)
 
-    # 绑定鼠标滚轮滚动（适配Windows）
     def on_mouse_wheel(event):
-        canvas.yview_scroll(int(-1*(event.delta/120)), "units")
+        canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+
     canvas.bind_all("<MouseWheel>", on_mouse_wheel)
 
-    # ===================== 以下是原有配置控件，仅修改父容器为main_frame，无任何逻辑修改 =====================
-    # 标题
-    tk.Label(main_frame, text="全局统一API配置（自动永久保存）", font=("微软雅黑", 12, "bold")).pack(anchor="w", pady=(0, 15))
+    tk.Label(main_frame, text="全局统一API配置（自动永久保存）", font=("微软雅黑", 12, "bold")).pack(anchor="w",
+                                                                                                   pady=(0, 15))
 
-    # API密钥
     tk.Label(main_frame, text="API 密钥：", font=ft).pack(anchor="w", pady=(0, 3))
-    entry_api_key = tk.Entry(main_frame, font=ft, show="*", width=75)
-    entry_api_key.insert(0, API_KEY)
+    entry_api_key = tk.Entry(main_frame, font=ft, show="*", width=75, textvariable=var_api_key)
     entry_api_key.pack(fill="x", pady=(0, 10))
 
-    # 接口地址
     tk.Label(main_frame, text="接口地址：", font=ft).pack(anchor="w", pady=(0, 3))
-    entry_base_url = tk.Entry(main_frame, font=ft, width=75)
-    entry_base_url.insert(0, BASE_URL)
+    entry_base_url = tk.Entry(main_frame, font=ft, width=75, textvariable=var_base_url)
     entry_base_url.pack(fill="x", pady=(0, 10))
 
-    # 对话模型
     tk.Label(main_frame, text="对话/多模态模型：", font=ft).pack(anchor="w", pady=(0, 3))
-    combo_model_chat = ttk.Combobox(main_frame, font=ft, width=75)
-    combo_model_chat.set(MODEL_CHAT)
+    combo_model_chat = ttk.Combobox(main_frame, font=ft, width=75, textvariable=var_model_chat)
     combo_model_chat.pack(fill="x", pady=(0, 10))
 
-    # 语音识别模型
     tk.Label(main_frame, text="语音识别模型：", font=ft).pack(anchor="w", pady=(0, 3))
-    combo_model_whisper = ttk.Combobox(main_frame, font=ft, width=75)
-    combo_model_whisper.set(MODEL_WHISPER)
+    combo_model_whisper = ttk.Combobox(main_frame, font=ft, width=75, textvariable=var_model_whisper)
     combo_model_whisper.pack(fill="x", pady=(0, 10))
 
-    # 截图间隔
     tk.Label(main_frame, text="截图间隔(秒)：", font=ft).pack(anchor="w", pady=(0, 3))
-    entry_interval = tk.Entry(main_frame, font=ft, width=20)
-    entry_interval.insert(0, str(CAPTURE_INTERVAL))
+    entry_interval = tk.Entry(main_frame, font=ft, width=20, textvariable=var_capture_interval)
     entry_interval.pack(anchor="w", pady=(0, 10))
 
-    # 音频设备
     tk.Label(main_frame, text="音频设备：", font=ft).pack(anchor="w", pady=(0, 3))
-    combo_audio_device = ttk.Combobox(main_frame, font=ft, state="readonly", width=55)
+    combo_audio_device = ttk.Combobox(main_frame, font=ft, state="readonly", width=55, textvariable=var_audio_device)
     combo_audio_device.pack(anchor="w", pady=(0, 3))
     tk.Button(main_frame, text="刷新设备", command=refresh_audio_devices, font=ft).pack(anchor="w", pady=(0, 8))
 
-    # 录音开关
-    audio_switch = tk.BooleanVar(value=True)
-    tk.Checkbutton(main_frame, text="开启系统声音录制", variable=audio_switch, font=ft).pack(anchor="w", pady=(5, 15))
+    tk.Checkbutton(main_frame, text="开启系统声音录制", variable=var_audio_switch, font=ft).pack(anchor="w",
+                                                                                                 pady=(5, 15))
 
-    # 刷新音频设备（原有逻辑）
     refresh_audio_devices()
 
-    # 窗口关闭时解绑鼠标滚轮事件，避免影响主窗口
     def on_close():
         canvas.unbind_all("<MouseWheel>")
         settings_win.destroy()
+
     settings_win.protocol("WM_DELETE_WINDOW", on_close)
 
 
-# ===================== 模型列表获取：失败不弹窗 =====================
 def fetch_model_list():
     update_status("模型列表使用预设：mimo-v2.5")
 
@@ -469,6 +453,10 @@ def test_api_connection():
 def test_audio_recording():
     def _test():
         try:
+            # 清理旧测试文件
+            if os.path.exists(test_audio_path):
+                os.remove(test_audio_path)
+
             update_status("🎤 5秒录音测试中...")
             spk = get_selected_audio_device()
             frames = []
@@ -495,6 +483,9 @@ def test_audio_recording():
 def test_screenshot():
     def _test():
         try:
+            if os.path.exists(test_screenshot_path):
+                os.remove(test_screenshot_path)
+
             global cap_area
             if cap_area is None:
                 update_status("❌ 未框选字幕区域")
@@ -514,7 +505,7 @@ def test_screenshot():
     threading.Thread(target=_test, daemon=True).start()
 
 
-# ===================== 课件导入 =====================
+# ===================== 课件导入（优化依赖报错） =====================
 def import_course():
     global pdf_content
     path = filedialog.askopenfilename(
@@ -525,25 +516,39 @@ def import_course():
         ext = path.split(".")[-1].lower()
         txt = ""
         if ext == "pdf":
-            import PyPDF2
-            r = PyPDF2.PdfReader(path)
-            for p in r.pages:
-                txt += p.extract_text() or ""
+            try:
+                import PyPDF2
+                r = PyPDF2.PdfReader(path)
+                for p in r.pages:
+                    txt += p.extract_text() or ""
+            except ImportError:
+                messagebox.showwarning("提示", "请安装 PyPDF2 ：pip install PyPDF2")
+                return
         elif ext in ("ppt", "pptx"):
-            from pptx import Presentation
-            prs = Presentation(path)
-            for s in prs.slides:
-                for shp in s.shapes:
-                    if hasattr(shp, "text"):
-                        txt += shp.text + "\n"
+            try:
+                from pptx import Presentation
+                prs = Presentation(path)
+                for s in prs.slides:
+                    for shp in s.shapes:
+                        if hasattr(shp, "text"):
+                            txt += shp.text + "\n"
+            except ImportError:
+                messagebox.showwarning("提示", "请安装 python-pptx ：pip install python-pptx")
+                return
         elif ext in ("doc", "docx"):
-            from docx import Document
-            doc = Document(path)
-            for p in doc.paragraphs:
-                txt += p.text + "\n"
+            try:
+                from docx import Document
+                doc = Document(path)
+                for p in doc.paragraphs:
+                    txt += p.text + "\n"
+            except ImportError:
+                messagebox.showwarning("提示", "请安装 python-docx ：pip install python-docx")
+                return
         else:
             with open(path, "r", encoding="utf-8") as f:
                 txt = f.read()
+        # 清理 surrogate 字符，防止后续 HTTP JSON 编码失败
+        txt = txt.encode("utf-8", errors="surrogatepass").decode("utf-8", errors="replace")
         pdf_content = txt
         update_status("课件加载完成，内容无截断")
     except Exception as e:
@@ -597,7 +602,8 @@ def select_area():
             "height": h
         }
         select_win.destroy()
-        update_status("✅ 框选成功")
+        save_config()
+        update_status("✅ 框选成功，区域已永久保存")
 
     canvas.bind("<ButtonPress-1>", on_press)
     canvas.bind("<B1-Motion>", on_drag)
@@ -629,9 +635,14 @@ def capture_image():
         return None
 
 
-# ===================== 录音转写 =====================
+# ===================== 录音转写（优化开关逻辑） =====================
 def record_audio_loop():
     global audio_running
+    # 未开启录音则直接退出
+    if not var_audio_switch.get():
+        audio_running = False
+        return
+
     frames = []
     try:
         dev = get_selected_audio_device()
@@ -645,8 +656,9 @@ def record_audio_loop():
             wf.setsampwidth(2)
             wf.setframerate(AUDIO_SAMPLE_RATE)
             wf.writeframes((data * 32767).astype(np.int16).tobytes())
-    except:
-        pass
+    except Exception as e:
+        update_status(f"录音异常：{str(e)[:30]}")
+        audio_running = False
 
 
 def audio_to_text():
@@ -658,10 +670,13 @@ def audio_to_text():
         with open(temp_audio_path, "rb") as f:
             res = whisper_client.audio.transcriptions.create(model=MODEL_WHISPER, file=f, language="zh")
         audio_text = res.text.strip()
-        os.remove(temp_audio_path)
+        if os.path.exists(temp_audio_path):
+            os.remove(temp_audio_path)
         return audio_text
-    except:
-        os.remove(temp_audio_path)
+    except Exception as e:
+        update_status(f"转写失败：{str(e)[:40]}")
+        if os.path.exists(temp_audio_path):
+            os.remove(temp_audio_path)
         return ""
 
 
@@ -672,9 +687,9 @@ def generate_note_thread():
         update_status("正在生成，请勿重复点击")
         return
     try:
-        if audio_switch.get():
+        if var_audio_switch.get():
             audio_to_text()
-        update_status("正在生成C语言网课笔记，无长度限制...")
+        update_status("正在生成网课笔记，无长度限制...")
 
         system_prompt = """C 语言网课笔记整理 精准整合版提示词
 你是一名精通 ISO C 标准（C99/C11）、具备高校 C 语言课程教研经验、专注计算机基础学科教学的专业助教，核心任务是：基于我提供的「课件截图、字幕文本、网课录音转写全文」三类核心素材，交叉核对、整合输出一份100% 准确、细节无遗漏、逻辑系统、可直接用于复习应试与实操复盘的 C 语言网课专属笔记，无需额外引导话术，直接输出符合要求的笔记正文。
@@ -730,7 +745,8 @@ def generate_note_thread():
 
         course = pdf_content if pdf_content else "无课件内容"
         audio = audio_text if audio_text else "无录音内容"
-        content = [{"type": "text", "text": system_prompt + f"\n\n【课件】\n{course}\n\n【录音】\n{audio}\n\n【截图】"}]
+        full_prompt = system_prompt + f"\n\n【课件】\n{course}\n\n【录音】\n{audio}\n\n【截图】"
+        content = [{"type": "text", "text": full_prompt}]
         for p in img_save_list[-200:]:
             b64 = image_to_base64(p)
             if b64:
@@ -747,9 +763,26 @@ def generate_note_thread():
 
         path = filedialog.asksaveasfilename(defaultextension=".md", filetypes=[("Markdown", "*.md"), ("文本", "*.txt")])
         if path:
+            safe_note = note.encode("utf-8", errors="surrogatepass").decode("utf-8", errors="replace")
             with open(path, "w", encoding="utf-8") as f:
-                f.write(note)
-            update_status("✅ 笔记生成完成")
+                f.write(safe_note)
+            update_status("笔记已保存，正在生成知识点图表...")
+
+            try:
+                import ds_diagram_generator as dg
+                blocks = dg.generate_diagrams_for_notes(safe_note, chat_client, GET_VISION_MODEL())
+                if blocks:
+                    updated_note = dg.embed_mermaid_in_note(safe_note, blocks)
+                    updated_note = updated_note.encode("utf-8", errors="surrogatepass").decode("utf-8", errors="replace")
+                    with open(path, "w", encoding="utf-8") as f:
+                        f.write(updated_note)
+                    update_status(f"笔记+{len(blocks)}张Mermaid图表生成完成")
+                else:
+                    update_status("笔记生成完成（未识别到可生成图表的知识点）")
+            except Exception as diag_err:
+                print(f"[图表生成] 异常: {diag_err}")
+                update_status(f"笔记生成完成（图表生成失败）")
+
             open_file_default(path)
         clear_img_folder()
     except Exception as e:
@@ -763,6 +796,37 @@ def generate_note_thread():
         audio_text = ""
 
 
+# ===================== 重新生成图表 =====================
+def regenerate_diagrams_from_file():
+    path = filedialog.askopenfilename(
+        title="选择要重新生成图表的笔记文件",
+        filetypes=[("Markdown", "*.md"), ("文本", "*.txt")]
+    )
+    if not path:
+        return
+
+    update_status("正在为已有笔记重新生成知识点图表...")
+    root.update_idletasks()
+
+    def _worker():
+        try:
+            import ds_diagram_generator as dg
+            diagrams = dg.regenerate_diagrams_for_file(path, chat_client, GET_VISION_MODEL())
+            if diagrams:
+                update_status(f"重新生成完成: {len(diagrams)}张图表")
+            else:
+                update_status("未识别到可生成图表的知识点")
+        except FileNotFoundError as e:
+            update_status(f"文件不存在: {str(e)[:40]}")
+        except Exception as e:
+            print(f"[重新生成图表] 异常: {e}")
+            update_status(f"图表生成失败: {str(e)[:40]}")
+
+    import threading
+    t = threading.Thread(target=_worker, daemon=True)
+    t.start()
+
+
 # ===================== 录制 =====================
 def start_record():
     global running, audio_running
@@ -774,7 +838,10 @@ def start_record():
     audio_running = True
     btn_start.config(state=tk.DISABLED)
     btn_stop.config(state=tk.NORMAL)
-    threading.Thread(target=record_audio_loop, daemon=True).start()
+
+    # 仅开启录音时启动录音线程
+    if var_audio_switch.get():
+        threading.Thread(target=record_audio_loop, daemon=True).start()
 
     def loop():
         while running:
@@ -794,6 +861,13 @@ def stop_record():
 
 # ===================== 退出（自动保存配置） =====================
 def exit_app():
+    # 清理临时文件
+    for p in [test_audio_path, test_screenshot_path, temp_audio_path]:
+        if os.path.exists(p):
+            try:
+                os.remove(p)
+            except:
+                pass
     save_config()
     root.destroy()
     sys.exit(0)
@@ -808,14 +882,14 @@ def clear_cache():
 def one_key_set_model():
     global MODEL_CHAT
     MODEL_CHAT = "mimo-v2.5"
+    var_model_chat.set(MODEL_CHAT)
     save_config()
     init_clients()
     messagebox.showinfo("成功", "已设置模型为 mimo-v2.5 并保存配置")
     update_status("✅ 模型已保存：mimo-v2.5")
 
 
-# ===================== 主界面 =====================
-# 启动时自动加载上次保存的配置
+# ===================== 主程序启动 =====================
 load_config()
 
 root = tk.Tk()
@@ -823,6 +897,15 @@ root.title("C语言网课笔记助手（配置自动保存版）")
 root.geometry("1000x700")
 root.minsize(800, 500)
 root.protocol("WM_DELETE_WINDOW", exit_app)
+
+# 初始化Tk变量
+var_api_key = tk.StringVar(value=API_KEY)
+var_base_url = tk.StringVar(value=BASE_URL)
+var_model_chat = tk.StringVar(value=MODEL_CHAT)
+var_model_whisper = tk.StringVar(value=MODEL_WHISPER)
+var_capture_interval = tk.StringVar(value=str(CAPTURE_INTERVAL))
+var_audio_device = tk.StringVar(value=LAST_AUDIO_DEVICE)
+var_audio_switch = tk.BooleanVar(value=True)
 
 # 菜单栏
 menu = tk.Menu(root)
@@ -877,6 +960,7 @@ tk.Button(qf, text="📂 导入课件", command=import_course).pack(side=tk.LEFT
 tk.Button(qf, text="🖱 框选区域", command=select_area).pack(side=tk.LEFT, padx=5)
 tk.Button(qf, text="⚙️ 设置", command=open_settings_window).pack(side=tk.LEFT, padx=5)
 tk.Button(qf, text="🔧 一键模型", command=one_key_set_model, bg="#fff3e0").pack(side=tk.LEFT, padx=5)
+tk.Button(qf, text="📊 重新生成图表", command=regenerate_diagrams_from_file, bg="#e3f2fd").pack(side=tk.LEFT, padx=5)
 
 # 测试按钮
 test_frame = tk.Frame(main)
@@ -889,6 +973,10 @@ tk.Button(test_frame, text="📸 测试字幕截图", command=test_screenshot, b
 status_bar = tk.Label(root, text="✅ 配置已自动加载 | 关闭程序自动保存", bd=1, relief=tk.SUNKEN, anchor=tk.W)
 status_bar.pack(side=tk.BOTTOM, fill=tk.X)
 
-# 初始化客户端
+refresh_audio_devices()
 init_clients()
+
+if cap_area:
+    update_status("✅ 已自动加载上一次框选的屏幕区域")
+
 root.mainloop()
